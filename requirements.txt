@@ -1,0 +1,1 @@
+vkpymusic @ git+https://github.com/issamansur/vkpymusic.git
