@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 START_DIR = os.getcwd()
 APP_DIR = os.path.expanduser(os.environ.get("VKMUSICFETCHER_HOME", "~/.local/share/vkmusicfetcher"))
@@ -25,6 +25,7 @@ DEFAULT_ROOT = os.path.expanduser("~/Music/vkmusicfetcher")
 MIN_SIZE = 100_000
 CHUNK = 100
 FALLBACK_LIMIT = 1000
+STATUS_MARK = {"ok": "+", "skip": "=", "nolink": "!", "fail": "x"}
 
 PLAYLIST_RE = re.compile(r"playlist/(-?\d+)_(\d+)(?:_([0-9a-f]+))?")
 TRACK_RE = re.compile(r"audio(-?\d+)_(\d+)(?:_([0-9a-f]+))?")
@@ -68,7 +69,7 @@ def pick_folder(args, default_name, ask=False):
         return resolve_out(args.out)
     name = args.name
     if name is None and ask and sys.stdin.isatty():
-        name = input(f"название плейлиста: ")
+        name = input(f"название плейлиста (Enter = {default_name}): ")
     return os.path.join(DEFAULT_ROOT, safe_name(name or "") or default_name)
 
 
@@ -154,16 +155,18 @@ def fetch_track(service, link):
 
 def download(song, folder):
     song.to_safe()
-    path = os.path.join(folder, f"{song}.mp3")
+    label = str(song)
+    path = os.path.join(folder, f"{label}.mp3")
+    partial = path + ".part"
     if os.path.exists(path) and os.path.getsize(path) > MIN_SIZE:
-        return f"уже есть: {song}"
+        return "skip", label
     if not song.url:
-        return f"нет ссылки: {song}"
+        return "nolink", label
     command = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-i", song.url,
         "-vn", "-c:a", "libmp3lame", "-q:a", "2",
-        path,
+        "-f", "mp3", partial,
     ]
     for _ in range(2):
         try:
@@ -171,20 +174,48 @@ def download(song, folder):
         except subprocess.TimeoutExpired:
             continue
         if result.returncode == 0:
-            return f"ok: {song}"
-    if os.path.exists(path):
-        os.remove(path)
-    return f"fail: {song}"
+            os.replace(partial, path)
+            return "ok", label
+    if os.path.exists(partial):
+        os.remove(partial)
+    return "fail", label
 
 
 def download_all(songs, folder, jobs):
     if not songs:
         fail("треков не найдено")
     os.makedirs(folder, exist_ok=True)
-    print(f"треков: {len(songs)} -> {folder}", flush=True)
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for line in pool.map(lambda song: download(song, folder), songs):
-            print(line, flush=True)
+    total = len(songs)
+    print(f"треков: {total} -> {folder}", flush=True)
+    counts = {"ok": 0, "skip": 0, "nolink": 0, "fail": 0}
+    problems = []
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    futures = [pool.submit(download, song, folder) for song in songs]
+    interrupted = False
+    try:
+        for done, future in enumerate(as_completed(futures), start=1):
+            status, label = future.result()
+            counts[status] += 1
+            if status in ("fail", "nolink"):
+                problems.append(label)
+            print(f"[{done}/{total}] {STATUS_MARK[status]} {label}", flush=True)
+    except KeyboardInterrupt:
+        interrupted = True
+        pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        pool.shutdown()
+    errors = counts["fail"] + counts["nolink"]
+    handled = sum(counts.values())
+    print(
+        f"{'прервано' if interrupted else 'готово'}: обработано {handled}/{total}, "
+        f"скачано {counts['ok']}, уже было {counts['skip']}, ошибок {errors}",
+        flush=True,
+    )
+    if problems:
+        print("не скачались:", flush=True)
+        for label in problems:
+            print(f"  {label}", flush=True)
+        print("запусти команду ещё раз, чтобы повторить только их", flush=True)
 
 
 def command_login(args):
